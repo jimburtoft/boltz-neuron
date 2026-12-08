@@ -326,7 +326,9 @@ def _install_uid_wrap_hook():
     _log("ref_space_uid %256 wrap installed (exact same-residue mask in bf16)")
 
 
-_ASYNC_WRITE = os.environ.get("BOLTZ_NEURON_ASYNC_WRITE", "0") == "1"   # K-41
+# K-41 / K-63: write each prediction on a background thread (byte-identical files). Default on: +9-11% structures/h at
+# 25 samples with 4 workers per trn2 device, ~0 at 1 sample (folding-neuron K-61). BOLTZ_NEURON_ASYNC_WRITE=0 disables.
+_ASYNC_WRITE = os.environ.get("BOLTZ_NEURON_ASYNC_WRITE", "1") == "1"
 _WRITE_POOL = None
 _PENDING = []
 
