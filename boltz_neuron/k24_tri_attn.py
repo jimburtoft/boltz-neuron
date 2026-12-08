@@ -46,7 +46,15 @@ TP_OUT = os.environ.get("BOLTZ_NEURON_K24_TPOUT", "0") == "1"
 # but does not show at module level (+0-11%) and is 11-32% slower at N>=704, so it is off by default.
 _PT_PE_MAX_N = int(os.environ.get("BOLTZ_NEURON_K24_PT_PE_MAX_N", "0"))
 
+# K-62 (opt-in, default off): BOLTZ_NEURON_K62=1 replaces the attention_cte fork with the purpose-built packed
+# triangle-attention core (boltz_neuron/k62_tri_attn_kernel.py: 4 rows of one head row-tiled on the PE at partitions
+# 0/32/64/96). BOLTZ_NEURON_K62_BIAS = pe (identity-matmul PSUM init, bf16 bias, default) | evict (fp32 DVE add).
+K62 = os.environ.get("BOLTZ_NEURON_K62", "0") == "1"
+K62_BIAS = os.environ.get("BOLTZ_NEURON_K62_BIAS", "pe").lower()
+K62_PT = os.environ.get("BOLTZ_NEURON_K62_PT", "dman").lower()   # P^T: dman (DMA, static descriptors) | pe | dma
+
 _cte = None
+_k62 = None
 _compiled = {}
 CALLS = {"k24": 0, "fallback": 0}
 
@@ -60,6 +68,23 @@ def _kernel():
     return _cte
 
 
+def _k62_kernel():
+    global _k62
+    if _k62 is None:
+        from torch_neuronx import wrap_nki
+        from boltz_neuron.k62_tri_attn_kernel import tri_attn_packed
+        _k62 = wrap_nki(tri_attn_packed)
+    return _k62[LNC]
+
+
+def _k62_ok(ic, H, D):
+    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0
+
+
+def _k62_bias(bias, scale):
+    return (bias / scale).to(torch.float32).contiguous()
+
+
 def _kernel_opts(J):
     """K-25 kernel options for a sequence length J (passed as kernel kwargs, so they are in the compile cache key)."""
     dge = os.environ.get("BOLTZ_NEURON_K24_DGE", "none")
@@ -70,6 +95,18 @@ def _kernel_opts(J):
 def _core(q, k, v, bias, scale):
     """q, k, v: [I, H, J, D] (q unscaled); bias [H, J, J] fp32 incl. key mask. -> o [I, H, J, D]."""
     I, H, J, D = q.shape
+    if _k62_ok(min(I, I_CHUNK), H, D) and I % min(I, I_CHUNK) == 0:
+        kern = _k62_kernel()
+        pb = _k62_bias(bias, scale)
+        outs = []
+        for i0 in range(0, I, I_CHUNK):
+            i1 = min(I, i0 + I_CHUNK)
+            qb = q[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
+            kb = k[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
+            vb = v[i0:i1].transpose(0, 1).reshape(-1, J, D).contiguous()
+            o = kern(qb, kb, vb, pb, scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
+            outs.append(o.reshape(H, i1 - i0, J, D).transpose(0, 1))
+        return torch.cat(outs, 0) if len(outs) > 1 else outs[0]
     cte = _kernel()[LNC]
     kw = _kernel_opts(J)
     pb = (bias / scale).to(torch.float32)               # kernel computes scale * (QK + bias)
@@ -146,16 +183,28 @@ def _forward_fn_v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting
     m = mask[0]
     real_rows = m.amax(1) > 0
     bias = tri.float() + (inf * (m.amax(0).float() - 1.0))[None, None, :]
-    q = torch.einsum("cijk,hdk->chijd", xc, w_q.view(H, D, C))           # [nc, H, ic, J, D]
+    k62 = _k62_ok(ic, H, D)
+    if k62:
+        q = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))       # [nc, H, ic, D, J] (K-62 kernel takes q^T)
+    else:
+        q = torch.einsum("cijk,hdk->chijd", xc, w_q.view(H, D, C))       # [nc, H, ic, J, D]
     v = torch.einsum("cijk,hdk->chijd", xc, w_v.view(H, D, C))
     k = torch.einsum("cijk,hdk->chidj", xc, w_k.view(H, D, C))           # [nc, H, ic, D, J]
     g = torch.sigmoid(torch.einsum("cijk,hdk->chijd", xc, w_g.view(H, D, C)))
     scale = 1.0 / math.sqrt(D)
-    cte = _kernel()[LNC]
-    kw = _kernel_opts(J)
-    pb = (bias / scale).to(torch.float32).contiguous()
     outs = []
-    for c in range(nc):
+    if k62:
+        kern = _k62_kernel()
+        pb = _k62_bias(bias, scale)
+        for c in range(nc):
+            o = kern(q[c].reshape(H * ic, D, J), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), pb,
+                     scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
+            outs.append(o.view(1, H, ic, J, D))
+    else:
+        cte = _kernel()[LNC]
+        kw = _kernel_opts(J)
+        pb = (bias / scale).to(torch.float32).contiguous()
+    for c in range(0 if k62 else nc):
         o = cte(q[c].reshape(H * ic, J, D), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), scale=scale,
                 causal_mask=False, tp_q=True, tp_k=False, position_bias=pb, bias_heads=H, **kw)
         outs.append(o.view(1, H, ic, J, D))
