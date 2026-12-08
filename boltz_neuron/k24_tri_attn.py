@@ -52,6 +52,9 @@ _PT_PE_MAX_N = int(os.environ.get("BOLTZ_NEURON_K24_PT_PE_MAX_N", "0"))
 K62 = os.environ.get("BOLTZ_NEURON_K62", "0") == "1"
 K62_BIAS = os.environ.get("BOLTZ_NEURON_K62_BIAS", "pe").lower()
 K62_PT = os.environ.get("BOLTZ_NEURON_K62_PT", "dman").lower()   # P^T: dman (DMA, static descriptors) | pe | dma
+# Size gate: the packed core is 1.9x faster on-core at J=384 but 1.12x at 704 and 0.86x at 1,024 (PE-instruction bound
+# above ~544), so it serves J <= K62_MAX_N and the attention_cte fork serves larger J.
+K62_MAX_N = int(os.environ.get("BOLTZ_NEURON_K62_MAX_N", "512"))
 
 _cte = None
 _k62 = None
@@ -77,8 +80,8 @@ def _k62_kernel():
     return _k62[LNC]
 
 
-def _k62_ok(ic, H, D):
-    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0
+def _k62_ok(ic, H, D, J=0):
+    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0 and J <= K62_MAX_N
 
 
 def _k62_bias(bias, scale):
@@ -95,7 +98,7 @@ def _kernel_opts(J):
 def _core(q, k, v, bias, scale):
     """q, k, v: [I, H, J, D] (q unscaled); bias [H, J, J] fp32 incl. key mask. -> o [I, H, J, D]."""
     I, H, J, D = q.shape
-    if _k62_ok(min(I, I_CHUNK), H, D) and I % min(I, I_CHUNK) == 0:
+    if _k62_ok(min(I, I_CHUNK), H, D, J) and I % min(I, I_CHUNK) == 0:
         kern = _k62_kernel()
         pb = _k62_bias(bias, scale)
         outs = []
@@ -183,7 +186,7 @@ def _forward_fn_v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting
     m = mask[0]
     real_rows = m.amax(1) > 0
     bias = tri.float() + (inf * (m.amax(0).float() - 1.0))[None, None, :]
-    k62 = _k62_ok(ic, H, D)
+    k62 = _k62_ok(ic, H, D, J)
     if k62:
         q = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))       # [nc, H, ic, D, J] (K-62 kernel takes q^T)
     else:
