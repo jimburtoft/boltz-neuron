@@ -55,6 +55,13 @@ K62_PT = os.environ.get("BOLTZ_NEURON_K62_PT", "dman").lower()   # P^T: dman (DM
 # Size gate: the packed core is 1.9x faster on-core at J=384 but 1.12x at 704 and 0.86x at 1,024 (PE-instruction bound
 # above ~544), so it serves J <= K62_MAX_N and the attention_cte fork serves larger J.
 K62_MAX_N = int(os.environ.get("BOLTZ_NEURON_K62_MAX_N", "512"))
+# K-62 v3 (tri_attn_shift): no row max and no identity-matmul bias init; softmax shifted by an exact per-row upper bound
+# of the scores (max_k bias' + |q| max_k |k|), fp32 bias added on the Vector Engine. On-core per 64-row call vs the
+# attention_cte fork: 544 1.567 vs 1.823 ms, 704 2.107 vs 2.340, 1,024 2.975 vs 3.093; rel vs fp64 0.0023 (fork 0.008).
+# BOLTZ_NEURON_K62_V3_MIN_N: J at or above which v3 serves instead of v1 (J <= K62_MAX_N) or the fork. 0 = off.
+# EXPERIMENTAL, off by default: inside the module graph v3 was slower (544 end node 35.0 vs 21.4 ms, ic=32 chunks) and the
+# 704 end-node graph fails to compile (NCC_IXRO002 'Undefined SB Memloc ... deconcat', neuronx-cc 2.29). Not shipped.
+K62_V3_MIN_N = int(os.environ.get("BOLTZ_NEURON_K62_V3_MIN_N", "0"))
 
 _cte = None
 _k62 = None
@@ -80,8 +87,29 @@ def _k62_kernel():
     return _k62[LNC]
 
 
+def _k62_v3(J):
+    return K62_V3_MIN_N > 0 and J >= K62_V3_MIN_N
+
+
 def _k62_ok(ic, H, D, J=0):
-    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0 and J <= K62_MAX_N
+    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0 and (J <= K62_MAX_N or _k62_v3(J))
+
+
+_k62s = None
+
+
+def _k62_call(qT, kT, v, pb, scale, H):
+    """Dispatch one packed call: v3 (shifted softmax) when _k62_v3(J), else v1."""
+    J = qT.shape[-1]
+    if _k62_v3(J):
+        global _k62s
+        if _k62s is None:
+            from torch_neuronx import wrap_nki
+            from boltz_neuron.k62_tri_attn_kernel import tri_attn_shift
+            _k62s = wrap_nki(tri_attn_shift)
+        from boltz_neuron.k62_tri_attn_kernel import shift_bound
+        return _k62s[LNC](qT, kT, v, pb, shift_bound(qT, kT, pb, H, scale), scale=scale)
+    return _k62_kernel()(qT, kT, v, pb, scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
 
 
 def _k62_bias(bias, scale):
@@ -99,7 +127,7 @@ def _core(q, k, v, bias, scale):
     """q, k, v: [I, H, J, D] (q unscaled); bias [H, J, J] fp32 incl. key mask. -> o [I, H, J, D]."""
     I, H, J, D = q.shape
     if _k62_ok(min(I, I_CHUNK), H, D, J) and I % min(I, I_CHUNK) == 0:
-        kern = _k62_kernel()
+
         pb = _k62_bias(bias, scale)
         outs = []
         for i0 in range(0, I, I_CHUNK):
@@ -107,7 +135,7 @@ def _core(q, k, v, bias, scale):
             qb = q[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
             kb = k[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
             vb = v[i0:i1].transpose(0, 1).reshape(-1, J, D).contiguous()
-            o = kern(qb, kb, vb, pb, scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
+            o = _k62_call(qb, kb, vb, pb, scale, H)
             outs.append(o.reshape(H, i1 - i0, J, D).transpose(0, 1))
         return torch.cat(outs, 0) if len(outs) > 1 else outs[0]
     cte = _kernel()[LNC]
@@ -197,11 +225,11 @@ def _forward_fn_v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting
     scale = 1.0 / math.sqrt(D)
     outs = []
     if k62:
-        kern = _k62_kernel()
+
         pb = _k62_bias(bias, scale)
         for c in range(nc):
-            o = kern(q[c].reshape(H * ic, D, J), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), pb,
-                     scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
+            o = _k62_call(q[c].reshape(H * ic, D, J), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), pb,
+                          scale, H)
             outs.append(o.view(1, H, ic, J, D))
     else:
         cte = _kernel()[LNC]
