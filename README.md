@@ -175,6 +175,7 @@ unchanged (see [Accuracy](#accuracy)): 3W7T 0.88 / 0.92 A, 5A7M 0.61 / 0.60 A (t
 
 | change | what it is | setting (off) |
 |---|---|---|
+| Packed triangle attention (up to 512 tokens) | a purpose-built NKI core (`boltz_neuron/k62_tri_attn_kernel.py`) packs 4 rows of one head onto the PE as 32-row tiles; 1.9x faster on-core at 384 tokens. +9% structures/h at 192 tokens, +6% at 384 (1 sample), +5% at 384 x 25 samples; above 512 tokens the NKI Library-based kernel serves (`BOLTZ_NEURON_K62_MAX_N`) | `BOLTZ_NEURON_K62=0` |
 | NKI triangle attention | triangle attention's core runs in an NKI kernel (a modified copy of the Neuron SDK's NKI Library `attention_cte`, vendored in `boltz_neuron/k24nkilib`): the per-head bias stays on chip and is added through a matmul. Per module 1.8-1.9x faster than stock at 384 tokens, 2.7-3.7x at 544-1,024, and closer to fp32 | `BOLTZ_NEURON_TRI_ATTN=stock` |
 | Split triangle multiplication | compiled LayerNorm + projections + gate, one batched matmul over the channels, compiled output norm + projection + gate: 1.4-1.6x per module (as one compiled graph it is 20-100x slower than op by op) | `BOLTZ_NEURON_TRIMUL=eager` |
 | Larger graphs per layer | the pair transition and the whole sequence stack of each Pairformer layer in one graph, residual adds folded into neighbouring graphs, the two triangle multiplications joined at their boundary: per layer 11.4 -> 8.8 ms at 192 tokens, 29.8 -> 26.7 ms at 384 | `BOLTZ_NEURON_LAYER_FUSE=0` |
@@ -433,6 +434,7 @@ Environment variables; the defaults are the validated configuration.
 | `BOLTZ_NEURON_TRI_ATTN` | `k24` on trn2 at LNC=2, else `stock` | `k24` = NKI triangle-attention core (see "NKI triangle attention"); `stock` = Boltz's PyTorch attention |
 | `BOLTZ_NEURON_K24_I_CHUNK` | `64` | pair rows per NKI kernel call |
 | `BOLTZ_NEURON_K24_BIAS` | `bf16` | `hilo` = carry the triangle bias at ~fp32 precision (two bf16 parts). Attention-core error 4.5x lower, module error ~3% lower, structures unchanged, ~7% slower |
+| `BOLTZ_NEURON_K62` | `1` (trn2, LNC=2) | packed triangle-attention core for inputs up to `BOLTZ_NEURON_K62_MAX_N` tokens (default 512; it is slower than the default kernel from ~1,024 tokens). `0` uses the attention_cte-based kernel at every size |
 | `BOLTZ_NEURON_K24_DGE` | `none` | DMA descriptor mode for the kernel's K/V/output transfers (`none` = static descriptors, frees the GpSimd engine; `sw` = the NKI Library default) |
 | `BOLTZ_NEURON_K24_PT` | `dma` | engine for the kernel's P transpose (`pe` is faster on-core at <= 544 tokens, slower above; no module-level gain measured) |
 | `BOLTZ_NEURON_STATIC_STEERING` | `1` | static-shape steering energy (`torch.where` instead of boolean-mask indexing; bit-exact). Without it every VDW energy call recompiles on Neuron |
