@@ -135,7 +135,8 @@ def trimul_mega(z, mask, wpgT, wgT, bpg, bg, wpoT, bpo, outgoing=True, cblk=8, d
             c = c0 + ci
             nisa.nc_matmul(dst=po[0:N, ci, 0:N], stationary=y_sb[0:N, 0:N, C + c], moving=y_sb[0:N, 0:N, c])
         for ci in range(cblk):
-            nisa.tensor_copy(dst=o_sb[0:N, 0:N, c0 + ci], src=po[0:N, ci, 0:N], engine=nisa.scalar_engine)
+            eng = (nisa.scalar_engine, nisa.vector_engine)[ci % 2]
+            nisa.tensor_copy(dst=o_sb[0:N, 0:N, c0 + ci], src=po[0:N, ci, 0:N], engine=eng)
 
     # ---- stage 3: LN(o) -> p_out -> * gate -> + z -> HBM (statistics first, then no ACT function at all) ----
     _stats(o_sb)
