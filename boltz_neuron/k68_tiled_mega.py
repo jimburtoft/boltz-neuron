@@ -96,9 +96,6 @@ def mid_tiled(o, gate, res, mask, wpoT, bpo, wpgT2, wgT2, bpg2, bg2, dge="auto")
                 nisa.tensor_scalar(dst=rs[0:_P, t:t + 1], data=mv[0:_P, 1:2], op0=nl.add, operand0=1e-5,
                                    engine=nisa.vector_engine)
             nisa.activation(dst=rs[0:_P, 0:NT], op=nl.rsqrt, data=rs[0:_P, 0:NT])          # ONE rsqrt per block
-            nisa.tensor_tensor(dst=mu[0:_P, 0:NT], data1=mu[0:_P, 0:NT], data2=rs[0:_P, 0:NT], op=nl.multiply)
-            nisa.tensor_scalar(dst=mu[0:_P, 0:NT], data=mu[0:_P, 0:NT], op0=nl.multiply, operand0=-1.0,
-                               engine=nisa.vector_engine)
             # ---- phase B: z2 = res + (LN(o) Wpo^T) * gate ; then LayerNorm statistics of z2 ----
             z2_sb = nl.ndarray((_P, NT, C), dtype=nl.bfloat16, buffer=nl.sbuf)
             mu2 = nl.ndarray((_P, NT), dtype=nl.float32, buffer=nl.sbuf)
@@ -106,8 +103,9 @@ def mid_tiled(o, gate, res, mask, wpoT, bpo, wpgT2, wgT2, bpg2, bg2, dge="auto")
             for t in range(NT):
                 r0 = t0 + t * _P
                 on = nl.ndarray((_P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.activation(dst=on[0:_P, 0:C], op=nl.copy, data=oT_sb[0:_P, t, 0:C], scale=rs[0:_P, t:t + 1],
-                                bias=mu[0:_P, t:t + 1])
+                nisa.tensor_scalar(dst=on[0:_P, 0:C], data=oT_sb[0:_P, t, 0:C], op0=nl.subtract,
+                                   operand0=mu[0:_P, t:t + 1], op1=nl.multiply, operand1=rs[0:_P, t:t + 1],
+                                   engine=nisa.vector_engine)
                 tp = nl.ndarray((C, _P), dtype=nl.bfloat16, buffer=nl.psum)
                 nisa.nc_transpose(dst=tp[0:C, 0:_P], data=on[0:_P, 0:C])
                 onT = nl.ndarray((C, _P), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -131,9 +129,6 @@ def mid_tiled(o, gate, res, mask, wpoT, bpo, wpgT2, wgT2, bpg2, bg2, dge="auto")
                 nisa.tensor_scalar(dst=rs2[0:_P, t:t + 1], data=mv[0:_P, 1:2], op0=nl.add, operand0=1e-5,
                                    engine=nisa.vector_engine)
             nisa.activation(dst=rs2[0:_P, 0:NT], op=nl.rsqrt, data=rs2[0:_P, 0:NT])
-            nisa.tensor_tensor(dst=mu2[0:_P, 0:NT], data1=mu2[0:_P, 0:NT], data2=rs2[0:_P, 0:NT], op=nl.multiply)
-            nisa.tensor_scalar(dst=mu2[0:_P, 0:NT], data=mu2[0:_P, 0:NT], op0=nl.multiply, operand0=-1.0,
-                               engine=nisa.vector_engine)
             # ---- phase C: the next prologue -- LN(z2) -> a2|b2 (channel-major, masked) and gate2 (unmasked) ----
             # The pair mask is binary, so masking xn before the projections equals masking y after them
             # ((0*xn)Wp * sigmoid((0*xn)Wg) = 0), which lets the mask be applied in token-major where it is a
@@ -145,8 +140,9 @@ def mid_tiled(o, gate, res, mask, wpoT, bpo, wpgT2, wgT2, bpg2, bg2, dge="auto")
             mT = nl.ndarray((C, _BLK), dtype=nl.bfloat16, buffer=nl.sbuf)       # the token mask on every channel row
             for t in range(NT):
                 xn = nl.ndarray((_P, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.activation(dst=xn[0:_P, 0:C], op=nl.copy, data=z2_sb[0:_P, t, 0:C], scale=rs2[0:_P, t:t + 1],
-                                bias=mu2[0:_P, t:t + 1])
+                nisa.tensor_scalar(dst=xn[0:_P, 0:C], data=z2_sb[0:_P, t, 0:C], op0=nl.subtract,
+                                   operand0=mu2[0:_P, t:t + 1], op1=nl.multiply, operand1=rs2[0:_P, t:t + 1],
+                                   engine=nisa.vector_engine)
                 tp = nl.ndarray((C, _P), dtype=nl.bfloat16, buffer=nl.psum)
                 nisa.nc_transpose(dst=tp[0:C, 0:_P], data=xn[0:_P, 0:C])
                 nisa.tensor_copy(dst=xT[0:C, t * _P:(t + 1) * _P], src=tp[0:C, 0:_P], engine=nisa.vector_engine)
