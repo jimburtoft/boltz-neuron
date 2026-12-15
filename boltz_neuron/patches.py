@@ -447,6 +447,80 @@ def _is_split_trimul(mod):
     return getattr(type(mod).forward, "__name__", "") == "_tri_mul_out_forward_split"
 
 
+# --- K-72: the K-68 NKI kernels on the LIVE xlayer path (K-71: _tm_pair_forward is never called) ---
+# BOLTZ_NEURON_K68_MIN_N: smallest token count N that uses the NKI prologue/MID/epilogue inside
+# _layer_pair_from_pro (0 = off, the default). The kernels need T = N*N divisible by 2048.
+K68_MIN_N = int(os.environ.get("BOLTZ_NEURON_K68_MIN_N", "0"))
+_K68 = {}
+_K68_W = {}
+
+
+def _k68_on(z):
+    n = z.shape[1]
+    return K68_MIN_N and n >= K68_MIN_N and z.shape[-1] == 128 and (n * n) % 2048 == 0
+
+
+def _k68_fns():
+    if not _K68:
+        from torch_neuronx import wrap_nki
+        from boltz_neuron.k66_ln_proj_kernel import tm_prologue, tm_epilogue
+        from boltz_neuron.k68_tiled_mega import mid_tiled
+        lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+        _K68["pro"] = wrap_nki(tm_prologue)[lnc]
+        _K68["mid"] = wrap_nki(mid_tiled)[lnc]
+        _K68["epi"] = wrap_nki(tm_epilogue)[lnc]
+    return _K68["pro"], _K68["mid"], _K68["epi"]
+
+
+def _k68_w(tm):
+    """Folded weights: LayerNorm gamma into W, beta as a per-output-channel row (see k67_mega_kernel.fold_ln)."""
+    f = lambda t: t.float()
+    bc = lambda v: v.reshape(1, -1).expand(128, -1).contiguous().to(torch.bfloat16)
+    row = lambda v: v.reshape(1, -1).contiguous().to(torch.bfloat16)
+    Wpg = torch.cat([f(tm.p_in.weight), f(tm.g_out.weight)], 0)
+    return dict(
+        pro=(bc(tm.norm_in.weight), bc(tm.norm_in.bias), tm.p_in.weight.t().contiguous(),
+             tm.g_in.weight.t().contiguous(), tm.g_out.weight.t().contiguous()),
+        wpoT=(f(tm.p_out.weight) * f(tm.norm_out.weight)).t().contiguous().to(torch.bfloat16),
+        bpo=row(f(tm.norm_out.bias) @ f(tm.p_out.weight).t()),
+        wpgT=(Wpg * f(tm.norm_in.weight)).t().contiguous().to(torch.bfloat16),
+        bpg=row(f(tm.norm_in.bias) @ Wpg.t()),
+        wgT=(f(tm.g_in.weight) * f(tm.norm_in.weight)).t().contiguous().to(torch.bfloat16),
+        bg=row(f(tm.norm_in.bias) @ f(tm.g_in.weight).t()),
+        epi=(tm.p_out.weight.t().contiguous(), bc(tm.norm_out.weight), bc(tm.norm_out.bias)),
+    )
+
+
+def _k68_weights(lay):
+    w = _K68_W.get(id(lay))
+    if w is None:
+        w = _K68_W[id(lay)] = (_k68_w(lay.tri_mul_out), _k68_w(lay.tri_mul_in))
+    return w
+
+
+def _k68_pro(lay, z, pm):
+    """NKI prologue for THIS layer's trimul_out: returns (gate, a, b); the gate is sigmoid(LN(z) @ g_out^T) of the
+    SAME layer, which this layer's _k68_mid_epi epilogue consumes. a/b are channel-major for the bmm."""
+    kpro, _, _ = _k68_fns()
+    wo, _ = _k68_weights(lay)
+    return kpro(z.reshape(-1, 128), pm.reshape(-1, 1), *wo["pro"], dge="auto", nacc=4)
+
+
+def _k68_mid_epi(lay, z, pm, gte, a, b, nxt):
+    """NKI MID (epilogue + residual + next prologue) then, for the last layer, the NKI epilogue.
+    Returns (z_out, gate_next, a_next, b_next) when nxt is given, else z_out."""
+    _, kmid, kepi = _k68_fns()
+    wo, wi = _k68_weights(lay)
+    n = z.shape[1]
+    zt = z.reshape(-1, 128); mt = pm.reshape(-1, 1)
+    o = torch.bmm(a.reshape(128, n, n), b.reshape(128, n, n).transpose(1, 2)).reshape(128, -1)
+    z2, gte2, a2, b2 = kmid(o, gte, zt, mt, wo["wpoT"], wo["bpo"], wi["wpgT"], wi["wgT"], wi["bpg"], wi["bg"],
+                            dge="auto")
+    o2 = torch.bmm(a2.reshape(128, n, n).transpose(1, 2), b2.reshape(128, n, n)).reshape(128, -1)
+    zo = kepi(o2, gte2, wi["epi"][0], wi["epi"][1], wi["epi"][2], z2, dge="auto", nacc=4)
+    return zo.reshape(z.shape)
+
+
 def _layer_pair_from_pro(lay, z, pm, xn, a, b):
     """trimul_out (from a precomputed prologue) + trimul_in + both K-24 nodes, as in _pairformer_layer_forward_fused."""
     to, ti = lay.tri_mul_out, lay.tri_mul_in
@@ -491,12 +565,33 @@ def _pairformer_module_forward_xlayer(self, s, z, mask, pair_mask, use_kernels=F
     if fpro is None:
         fpro = _TM_COMPILED[pro_key] = torch.compile(_tm_prologue, backend="neuron", fullgraph=True, dynamic=False)
     to0 = layers[0].tri_mul_out
-    xn, a, b = fpro(z, pm, to0.norm_in.weight, to0.norm_in.bias, to0.p_in.weight, to0.g_in.weight)
+    k68 = _k68_on(z)
+    if k68:
+        # K-72: NKI prologue once, then per layer: NKI MID + epilogue + the two K-24 attention nodes, and the
+        # compiled tail. The NKI prologue emits the epilogue's GATE instead of xn, and a/b channel-major.
+        xn, a, b = _k68_pro(layers[0], z, pm)
+    else:
+        xn, a, b = fpro(z, pm, to0.norm_in.weight, to0.norm_in.bias, to0.p_in.weight, to0.g_in.weight)
     for i, lay in enumerate(layers):
-        z = _layer_pair_from_pro(lay, z, pm, xn, a, b)
+        if k68:
+            z = _k68_mid_epi(lay, z, pm, xn, a, b, True)
+            from boltz_neuron import k24_tri_attn as _K
+            z = _K.forward(lay.tri_att_start, z, mask=pm, residual=True)
+            z = _K.forward(lay.tri_att_end, z, mask=pm, residual=True)
+        else:
+            z = _layer_pair_from_pro(lay, z, pm, xn, a, b)
         if i + 1 < len(layers):
             nt = layers[i + 1].tri_mul_out
-            s, z, xn, a, b = ftp(s, z, mask, pm, lay, (nt.norm_in.weight, nt.norm_in.bias, nt.p_in.weight, nt.g_in.weight))
+            if k68:
+                tkey = ("k68tail", tuple(z.shape), tuple(s.shape), z.dtype, type(lay.attention).__name__)
+                ft = _TAIL_COMPILED.get(tkey)
+                if ft is None:
+                    ft = _TAIL_COMPILED[tkey] = torch.compile(_layer_tail, backend="neuron", fullgraph=True,
+                                                              dynamic=False)
+                s, z = ft(lay, s, z, mask)
+                xn, a, b = _k68_pro(layers[i + 1], z, pm)
+            else:
+                s, z, xn, a, b = ftp(s, z, mask, pm, lay, (nt.norm_in.weight, nt.norm_in.bias, nt.p_in.weight, nt.g_in.weight))
         else:
             tkey = (tuple(z.shape), tuple(s.shape), z.dtype, type(lay.attention).__name__)
             ft = _TAIL_COMPILED.get(tkey)
