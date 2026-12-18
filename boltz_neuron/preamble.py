@@ -134,10 +134,24 @@ if INSTANCE.startswith("trn2"):
         if os.environ["BOLTZ_FIX_MAX_PARALLEL_SAMPLES"] == "1":
             os.environ.setdefault("BOLTZ_NEURON_AUTO_MPS", "1")
     elif os.environ.get("BOLTZ_NEURON_LNC1_KERNELS", "0") == "1":
-        # K-29 experiment: the same kernels / defaults at LNC=1 (not validated as a default)
+        # K-29 experiment, extended by K-78: the LNC=2 default stack at LNC=1 (8 logical cores of 12 GB).
+        # K-29 only enabled the K-24/K-28/K-31 set; K-52 (xlayer), K-62 (packed core), K-51 (drop conf logits)
+        # and the K-54/K-56/K-57 size gates were added after and were never turned on here -- so every LNC=1
+        # number before K-78 understates it. Size-gated: LNC=1 halves per-core HBM, so max-N is lower.
         os.environ.setdefault("BOLTZ_NEURON_TRI_ATTN", "k24")
         os.environ.setdefault("BOLTZ_NEURON_TRIMUL", "split")
         os.environ.setdefault("BOLTZ_NEURON_LAYER_FUSE", "pair")
+        os.environ.setdefault("BOLTZ_NEURON_XLAYER", "1")                   # K-52
+        os.environ.setdefault("BOLTZ_NEURON_K62", "1")                      # K-62 packed core (<= K62_MAX_N)
+        os.environ.setdefault("BOLTZ_NEURON_DROP_CONF_LOGITS", "1")         # K-51
+        os.environ.setdefault("BOLTZ_NEURON_MSA_FUSE", "1")                 # K-38
+        os.environ.setdefault("BOLTZ_NEURON_ATOM_GRAPH_BREAK", "1")
+        # K-78: the size gates matter MORE at LNC=1 (12 GB per core, not 24). Scale them down by half so the
+        # stock-layer fallback engages at the same fraction of capacity; re-measured in K-78.
+        os.environ.setdefault("BOLTZ_NEURON_STOCK_ABOVE_N", "832")          # K-54's 1152 halved-ish
+        os.environ.setdefault("BOLTZ_NEURON_STOCK_ABOVE_N_MSA", "768")
+        os.environ.setdefault("BOLTZ_NEURON_STOCK_ABOVE_N_MSA_DEEP", "384")
+        os.environ.setdefault("BOLTZ_NEURON_OPM_CHUNK", "4")
         # K-37: device-side rigid alignment at LNC=1 too: +1.0-6.8% structures/h (8 workers), accuracy unchanged
         os.environ.setdefault("BOLTZ_NEURON_DEVICE_ALIGN", "1")
         os.environ.setdefault("BOLTZ_FIX_MAX_PARALLEL_SAMPLES", "1")
